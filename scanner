@@ -1,0 +1,230 @@
+"""
+Swing-trading stock scanner with Streamlit UI
+- Scans all NASDAQ + NYSE stocks
+- Multiprocessing + multithreading for speed
+- Filters: Liquidity > $20M, Price between $1 and $5
+- Shows Top 5 leaderboard
+- Embeds latest news headlines with clickable links
+- Start & Refresh buttons in Streamlit app
+"""
+
+import yfinance as yf
+import pandas as pd
+import numpy as np
+from datetime import datetime, timedelta
+import requests
+from io import StringIO
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import multiprocessing
+import feedparser
+import streamlit as st
+
+# -------------------------
+# Parameters
+# -------------------------
+LOOKBACK_DAYS = 200
+MIN_DAYS_REQUIRED = 60
+TOP_N = 5  # changed to Top 5
+
+# Filters
+LIQUIDITY_MIN_DOLLARS = 20_000_000
+MIN_PRICE = 1.0
+MAX_PRICE = 5.0
+
+# Scoring weights
+WEIGHTS = {
+    "above_sma50": 2.0,
+    "price_above_ema20": 1.0,
+    "rsi_zone": 1.5,
+    "macd_bull": 2.0,
+    "volume_spike": 1.5,
+    "breakout_20": 2.0,
+    "momentum_pct": 1.0,
+}
+
+# -------------------------
+# Indicator helpers
+# -------------------------
+def sma(series, window):
+    return series.rolling(window=window, min_periods=1).mean()
+
+def ema(series, window):
+    return series.ewm(span=window, adjust=False).mean()
+
+def rsi(series, window=14):
+    delta = series.diff()
+    up = delta.clip(lower=0)
+    down = -1 * delta.clip(upper=0)
+    ma_up = up.rolling(window=window, min_periods=window).mean()
+    ma_down = down.rolling(window=window, min_periods=window).mean()
+    rs = ma_up / ma_down
+    return 100 - (100 / (1 + rs))
+
+def macd(series, fast=12, slow=26, signal=9):
+    ema_fast = ema(series, fast)
+    ema_slow = ema(series, slow)
+    macd_line = ema_fast - ema_slow
+    signal_line = macd_line.ewm(span=signal, adjust=False).mean()
+    hist = macd_line - signal_line
+    return macd_line, signal_line, hist
+
+# -------------------------
+# Scoring function
+# -------------------------
+def score_ticker(df):
+    latest = df.iloc[-1]
+    score = 0.0
+
+    if latest.Close > latest.SMA50:
+        score += WEIGHTS["above_sma50"]
+    if latest.Close > latest.EMA20:
+        score += WEIGHTS["price_above_ema20"]
+    if 35 <= latest.RSI14 <= 70:
+        score += WEIGHTS["rsi_zone"]
+    if latest.MACD > latest.MACD_SIGNAL:
+        score += WEIGHTS["macd_bull"]
+    if latest.Volume > 1.5 * latest.VOL20:
+        score += WEIGHTS["volume_spike"]
+    if latest.Close > latest.HIGH20:
+        score += WEIGHTS["breakout_20"]
+
+    if len(df) >= 6:
+        pct5 = (latest.Close / df.Close.iloc[-6] - 1) * 100
+    else:
+        pct5 = 0
+    score += WEIGHTS["momentum_pct"] * max(min(pct5 / 5.0, 1.0), -1.0)
+
+    return score
+
+# -------------------------
+# Data functions
+# -------------------------
+def analyze_ticker(ticker):
+    end = datetime.now()
+    start = end - timedelta(days=LOOKBACK_DAYS * 2)
+
+    try:
+        data = yf.download(
+            ticker,
+            start=start.strftime("%Y-%m-%d"),
+            end=end.strftime("%Y-%m-%d"),
+            progress=False,
+            threads=False
+        )
+    except Exception:
+        return None
+
+    if data is None or len(data) < MIN_DAYS_REQUIRED:
+        return None
+
+    df = data[['Open','High','Low','Close','Volume']].dropna()
+
+    # indicators
+    df['EMA20'] = ema(df['Close'], 20)
+    df['SMA50'] = sma(df['Close'], 50)
+    df['SMA200'] = sma(df['Close'], 200)
+    df['RSI14'] = rsi(df['Close'], 14)
+    macd_line, signal_line, hist = macd(df['Close'])
+    df['MACD'] = macd_line
+    df['MACD_SIGNAL'] = signal_line
+    df['VOL20'] = df['Volume'].rolling(20).mean()
+    df['HIGH20'] = df['High'].rolling(20).max()
+    df['DollarVol20'] = df['Close'] * df['VOL20']
+
+    df = df.dropna()
+    if len(df) < 30:
+        return None
+
+    latest = df.iloc[-1]
+
+    # Liquidity filter
+    if latest.DollarVol20 < LIQUIDITY_MIN_DOLLARS:
+        return None
+
+    # Price filter
+    if not (MIN_PRICE <= latest.Close <= MAX_PRICE):
+        return None
+
+    score = score_ticker(df)
+
+    return {
+        "Ticker": ticker,
+        "Date": df.index[-1].strftime("%Y-%m-%d"),
+        "Close": round(latest.Close, 2),
+        "Score": round(score, 3),
+        "RSI14": round(latest.RSI14, 2),
+        "MACD": round(latest.MACD, 3),
+        "MACD_SIGNAL": round(latest.MACD_SIGNAL, 3),
+        "Volume": int(latest.Volume),
+        "DollarVol20": round(latest.DollarVol20, 2),
+    }
+
+def get_us_tickers():
+    urls = {
+        "nasdaq": "https://old.nasdaq.com/screening/companies-by-name.aspx?exchange=nasdaq&render=download",
+        "nyse": "https://old.nasdaq.com/screening/companies-by-name.aspx?exchange=nyse&render=download"
+    }
+    tickers = []
+    for url in urls.values():
+        resp = requests.get(url)
+        df = pd.read_csv(StringIO(resp.text))
+        tickers.extend(df["Symbol"].tolist())
+    return list(set(tickers))
+
+# -------------------------
+# News function
+# -------------------------
+def get_news_links(ticker, limit=3):
+    """Return list of (title, url) for news headlines."""
+    try:
+        url = f"https://news.google.com/rss/search?q={ticker}+stock"
+        feed = feedparser.parse(url)
+        return [(entry.title, entry.link) for entry in feed.entries[:limit]]
+    except Exception as e:
+        return [(f"Error fetching news: {e}", "#")]
+
+# -------------------------
+# Scanner function
+# -------------------------
+def scan_stocks(top_n=TOP_N):
+    tickers = get_us_tickers()
+
+    all_results = []
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        futures = {executor.submit(analyze_ticker, t): t for t in tickers}
+        for future in as_completed(futures):
+            res = future.result()
+            if res:
+                res["News"] = get_news_links(res["Ticker"], limit=3)
+                all_results.append(res)
+
+    if not all_results:
+        return pd.DataFrame()
+
+    df = pd.DataFrame(all_results).sort_values("Score", ascending=False).head(top_n)
+    return df
+
+# -------------------------
+# Streamlit App
+# -------------------------
+st.set_page_config(page_title="Swing Scanner", layout="wide")
+
+st.title("📈 Swing Trading Stock Scanner with News")
+st.write("Filters: Liquidity > $20M | Price $1–$5")
+
+if st.button("🚀 Start Scan"):
+    df = scan_stocks(TOP_N)  # full scan (all tickers)
+    if df.empty:
+        st.error("No results found.")
+    else:
+        st.success(f"✅ Scan complete! Showing Top {TOP_N} Stocks with News.")
+        for _, row in df.iterrows():
+            st.subheader(f"{row['Ticker']} — ${row['Close']} (Score: {row['Score']})")
+            st.write(f"RSI: {row['RSI14']} | MACD: {row['MACD']} vs {row['MACD_SIGNAL']} | Volume: {row['Volume']:,}")
+            
+            # News
+            for title, link in row["News"]:
+                st.markdown(f"- [{title}]({link})")
+
+    if st.button("🔄 Refresh Results"):
+        st.experimental_rerun()
